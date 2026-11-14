@@ -51,7 +51,6 @@ CREDITS_PATH = RESOURCES_DIR_PATH / "IMAGE_CREDITS.md"
 # Download constants
 USER_AGENT = "project-prototype/0.1.0 (https://github.com/jonesmartins/project-prototype)"
 MAX_WORKERS = 2  # As recommended in Wikimedia's robot policy
-MAX_DOWNLOAD_SPEED = "25 Mbps"  # TODO: Implement.
 MAX_CHUNK_SIZE = 8192  # 8 KiB
 MAX_IMAGE_SIZE = 50 * (2**20)  # 50 MiB
 
