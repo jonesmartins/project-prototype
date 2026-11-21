@@ -8,6 +8,7 @@ import threading
 import time
 import types
 import typing as t
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -45,17 +46,18 @@ RESOURCES_DIR_PATH = PROJECT_DIR_PATH.joinpath("tests", "resources")
 
 # Files that may not exist
 IMAGES_DIR_PATH = RESOURCES_DIR_PATH.joinpath("images")
-IMAGES_TO_DOWNLOAD_PATH = RESOURCES_DIR_PATH / "images_to_download.json"
+MANIFEST_PATH = RESOURCES_DIR_PATH / "image_manifest.json"
 CREDITS_PATH = RESOURCES_DIR_PATH / "IMAGE_CREDITS.md"
 
 # Download constants
 USER_AGENT = "project-prototype/0.1.0 (https://github.com/jonesmartins/project-prototype)"
-MAX_WORKERS = 2  # As recommended in Wikimedia's robot policy
+MAX_WORKERS = 2  # As recommended by Wikimedia's robot policy
 MAX_CHUNK_SIZE = 8192  # 8 KiB
-MAX_IMAGE_SIZE = 50 * (2**20)  # 50 MiB
+MAX_CONTENT_LENGTH = 50 * (2**20)  # 50 MiB
 
 ALLOWED_IMAGE_HOSTS = {"upload.wikimedia.org"}
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 console = Console()
 done_event = threading.Event()
@@ -80,15 +82,14 @@ class Skipped:
 
 Outcome = Success[S] | Failure | Skipped
 
-Hash = t.NewType("Hash", str)
+Sha256Hash = t.NewType("Sha256Hash", str)
 
 
-class ImageData(BaseModel):
+class ImageEntry(BaseModel):
     model_config = ConfigDict(
         str_strip_whitespace=True,
         extra="forbid",
         frozen=True,
-        validate_by_name=True,
     )
 
     image_url: t.Annotated[
@@ -98,11 +99,11 @@ class ImageData(BaseModel):
             host_required=True,
         ),
     ]
-    sha256: Hash = Field(pattern=r"^[0-9a-f]{64}$")
+    sha256: Sha256Hash = Field(pattern=r"^[0-9a-f]{64}$")
     author: t.Annotated[str, StringConstraints(min_length=1)]
     file_name: t.Annotated[str, StringConstraints(min_length=1)]
     license_name: t.Annotated[str, StringConstraints(min_length=1)]
-    data_url: HttpUrl | None = None
+    source_url: HttpUrl | None = None
     license_url: HttpUrl | None = None
 
     @field_validator("image_url")
@@ -124,20 +125,21 @@ class ImageData(BaseModel):
             msg = "file_name must be in format `<name>.<extension>`"
             raise ValidationError(msg)
 
-        if path.suffix.lower() not in ALLOWED_EXTENSIONS:
-            msg = f"extension must be one of {sorted(ALLOWED_EXTENSIONS)}"
+        extension = path.suffix.lower()[1:]
+        if extension not in ALLOWED_EXTENSIONS:
+            msg = f"extension ({extension}) must be one of {sorted(ALLOWED_EXTENSIONS)}"
             raise ValidationError(msg)
 
         return v
 
 
 def download_image(
-    image_data: ImageData,
+    image_entry: ImageEntry,
     session: requests.Session,
     progress_bar: Progress,
     task_id: TaskID,
-) -> Outcome[tuple[io.BytesIO, Hash]]:
-    image_url = image_data.image_url.encoded_string()
+) -> Outcome[tuple[io.BytesIO, Sha256Hash]]:
+    image_url = image_entry.image_url.encoded_string()
 
     with session.get(
         image_url,
@@ -162,17 +164,17 @@ def download_image(
             msg = f"image URL request did not return an image: {content_type}"
             return Failure(msg)
 
-        image_size = int(response.headers.get("Content-Length", -1))
+        content_length = int(response.headers.get("Content-Length", -1))
 
-        if image_size < 0 or image_size > MAX_IMAGE_SIZE:
+        if content_length < 0 or content_length > MAX_CONTENT_LENGTH:
             progress_bar.update(
                 task_id,
                 description="[red]image size out of bounds",
             )
-            msg = f"image size is out of bounds [0..{MAX_IMAGE_SIZE} B]: {image_size} B"
+            msg = f"image size is out of bounds [0..{MAX_CONTENT_LENGTH} B]: {content_length} B"
             return Failure(msg)
 
-        progress_bar.update(task_id, total=image_size)
+        progress_bar.update(task_id, total=content_length)
 
         image_buffer = io.BytesIO()
 
@@ -201,21 +203,21 @@ def download_image(
         for chunk in response.iter_content(MAX_CHUNK_SIZE):
             chunk_size = image_buffer.write(chunk)
             total_bytes += chunk_size
-            if total_bytes > MAX_IMAGE_SIZE:
+            if total_bytes > MAX_CONTENT_LENGTH:
                 progress_bar.update(
                     task_id,
                     description="[red]image size out of bounds",
                 )
-                msg = f"image size is out of bounds [0..{MAX_IMAGE_SIZE} B]: {total_bytes} B"
+                msg = f"image size is out of bounds [0..{MAX_CONTENT_LENGTH} B]: {total_bytes} B"
                 return Failure(msg)
 
             sha256_hash.update(chunk)
             progress_bar.update(task_id, advance=chunk_size)
 
     # Confirm file was downloaded completely
-    if total_bytes < image_size:
+    if total_bytes < content_length:
         progress_bar.update(task_id, description="[red]incomplete download")
-        msg = f"image download was incomplete: {image_data.file_name}"
+        msg = f"image download was incomplete: {image_entry.file_name}"
         return Failure(msg)
 
     progress_bar.update(
@@ -224,21 +226,21 @@ def download_image(
         completed=total_bytes,
     )
 
-    return Success((image_buffer, Hash(sha256_hash.hexdigest())))
+    return Success((image_buffer, Sha256Hash(sha256_hash.hexdigest())))
 
 
-def thread(
+def task(
     progress_bar: Progress,
     session: requests.Session,
     task_id: TaskID,
-    image_data: ImageData,
+    image_entry: ImageEntry,
 ) -> Outcome[Path]:
     if done_event.is_set():
         msg = "interrupted before download"
         return Skipped(msg)
 
     outcome = download_image(
-        image_data=image_data,
+        image_entry=image_entry,
         session=session,
         progress_bar=progress_bar,
         task_id=task_id,
@@ -249,13 +251,7 @@ def thread(
         case _:
             return outcome
 
-    # TODO: SHA-256 not matching.
-    console.log(
-        f"({image_data.file_name}) Expected SHA256:  {image_data.sha256}"
-    )
-    console.log(f"({image_data.file_name}) Image SHA256:  {sha256_hex}")
-
-    if image_data.sha256 != sha256_hex:
+    if image_entry.sha256 != sha256_hex:
         progress_bar.update(
             task_id,
             description="[red]SHA-256 hashes don't match",
@@ -270,7 +266,7 @@ def thread(
 
     # Save image to temporary file before renaming it
     # in case something goes wrong.
-    target_path = IMAGES_DIR_PATH / image_data.file_name
+    target_path = IMAGES_DIR_PATH / image_entry.file_name
     partial_image_path = target_path.with_suffix(".part")
     try:
         partial_image_path.write_bytes(image_buffer.getbuffer())
@@ -287,7 +283,7 @@ def thread(
             task_id,
             description="[green]saved to file",
         )
-        partial_image_path.replace(target_path)
+        partial_image_path.with_suffix(target_path.suffix)
 
     return Success(target_path)
 
@@ -304,44 +300,42 @@ def handle_sigint(signum: int, frame: types.FrameType | None) -> None:  # noqa: 
         os._exit(130)
 
     done_event.set()
-    console.log(
+    console.print(
         "[yellow]Finishing current downloads... Ctrl+C again to force quit",
     )
 
 
-def load_image_data(path: Path) -> list[ImageData]:
-    type_adapter = TypeAdapter(list[ImageData])
-    all_images_data = type_adapter.validate_json(path.read_bytes())
-    logger.info(f"Found {len(all_images_data)} image data.")
+def load_manifest(path: Path) -> list[ImageEntry]:
+    type_adapter = TypeAdapter(list[ImageEntry])
+    entries = type_adapter.validate_json(path.read_bytes())
+    logger.info(f"Found {len(entries)} entries.")
 
-    # All file_names are unique, otherwise they'd overwrite each other.
-    names = [i.file_name for i in all_images_data]
-
-    if len(names) != len(set(names)):
-        duplicates = sorted({n for n in names if names.count(n) > 1})
-        msg = f"duplicate file_name entries: {duplicates}"
+    # File names must unique, otherwise they'd overwrite each other.
+    name_counter = Counter([i.file_name for i in entries])
+    most_common_name = name_counter.most_common(1)
+    if most_common_name and most_common_name[0][1] > 1:
+        msg = f"duplicated filename: {most_common_name[0][0]} (appears {most_common_name[0][1]} times)"
         raise ValueError(msg)
 
-    return all_images_data
+    return entries
 
 
-def select_images_to_download(
-    image_data_list: list[ImageData],
-) -> list[ImageData]:
-    images_to_download: list[ImageData] = []
-    for image_data in image_data_list:
-        dest_path = IMAGES_DIR_PATH / image_data.file_name
+def find_missing_or_corrupt(entries: list[ImageEntry]) -> list[ImageEntry]:
+    images_to_download: list[ImageEntry] = []
+    for entry in entries:
+        dest_path = IMAGES_DIR_PATH / entry.file_name
         if not dest_path.exists():
-            images_to_download.append(image_data)
+            images_to_download.append(entry)
         else:
             file_sha256 = hashlib.sha256(dest_path.read_bytes())
 
-            if file_sha256.hexdigest() != image_data.sha256:
-                images_to_download.append(image_data)
+            if file_sha256.hexdigest() != entry.sha256:
+                images_to_download.append(entry)
+
     return images_to_download
 
 
-def download_images(images_to_download: list[ImageData]) -> list[Path]:
+def download_images(images_to_download: list[ImageEntry]) -> list[Path]:
     download_progress_bar = Progress(
         TextColumn("[bold blue]{task.fields[filename]}", justify="right"),
         BarColumn(bar_width=None),
@@ -363,7 +357,7 @@ def download_images(images_to_download: list[ImageData]) -> list[Path]:
         session.headers.update({"User-Agent": USER_AGENT})
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            futures: dict[Future[Outcome[Path]], ImageData] = {}
+            futures: dict[Future[Outcome[Path]], ImageEntry] = {}
 
             for image_data in images_to_download:
                 task_id = download_progress_bar.add_task(
@@ -374,7 +368,7 @@ def download_images(images_to_download: list[ImageData]) -> list[Path]:
                 )
 
                 future = pool.submit(
-                    thread,
+                    task,
                     download_progress_bar,
                     session,
                     task_id,
@@ -399,13 +393,15 @@ def download_images(images_to_download: list[ImageData]) -> list[Path]:
         return successes
 
 
-def md_escape(v: str) -> str:
-    characters_to_escape = re.compile(r"([\\`*_{}\[\]()<>#+!|~&])")
-    return characters_to_escape.sub(r"\\\1", v)
+_MD_SPECIAL_CHARACTERS = re.compile(r"([\\`*_{}\[\]()<>#+!|~&])")
+
+
+def escape_markdown(v: str) -> str:
+    return _MD_SPECIAL_CHARACTERS.sub(r"\\\1", v)
 
 
 def write_credits(
-    all_images_data: list[ImageData],
+    all_images_data: list[ImageEntry],
     credits_path: Path,
 ) -> None:
     if not all_images_data:
@@ -416,16 +412,16 @@ def write_credits(
         "| --- | --- | --- |",
     ]
     lines += [
-        f"| {md_escape(i.file_name)} | {md_escape(i.author)} | [{md_escape(i.license_name)}]({i.license_url}) |"
+        f"| {escape_markdown(i.file_name)} | {escape_markdown(i.author)} | [{escape_markdown(i.license_name)}]({i.license_url}) |"
         for i in all_images_data
         if (IMAGES_DIR_PATH / i.file_name).exists()
     ]
     credits_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def save_resized_versions(
+def save_resized_copies(
     paths: t.Sequence[Path],
-    resizes: t.Sequence[float],
+    scale_factors: t.Sequence[float],
 ) -> None:
     resize_progress_bar = Progress(
         TextColumn("[bold blue]{task.fields[filename]}", justify="right"),
@@ -444,16 +440,16 @@ def save_resized_versions(
             task_id = resize_progress_bar.add_task(
                 "resizing...",
                 start=False,
-                total=len(resizes),
+                total=len(scale_factors),
                 filename=path.name,
             )
             with Image.open(
                 path,
-                formats=list(ALLOWED_EXTENSIONS),
+                formats=list(ALLOWED_FORMATS),
             ) as image:
                 (curr_width, curr_height) = image.size
-                for resize in resizes:
-                    progress_bar.update(
+                for resize in scale_factors:
+                    resize_progress_bar.update(
                         task_id,
                         description=f"[green]resizing {100 * resize}%",
                     )
@@ -466,34 +462,34 @@ def save_resized_versions(
                     resized_image.save(resized_image_path)
 
 
-def main(image_data_path: Path) -> None:
+def main(manifest_path: Path) -> None:
     signal.signal(signal.SIGINT, handle_sigint)
 
-    logger.info(f"Loading image data from {image_data_path}")
-    all_images_data = load_image_data(image_data_path)
+    logger.info(f"Loading image manifest from {manifest_path}")
+    image_entries = load_manifest(manifest_path)
 
     logger.info(f"Writing credits markdown file: {CREDITS_PATH}")
-    write_credits(all_images_data, credits_path=CREDITS_PATH)
+    write_credits(image_entries, credits_path=CREDITS_PATH)
 
-    logger.info(f"Selecting images to download from {image_data_path}")
-    images_to_download = (
-        all_images_data
+    logger.info(f"Selecting images to download from {manifest_path}")
+    entries_to_download = (
+        image_entries
         if not IMAGES_DIR_PATH.exists()
-        else select_images_to_download(all_images_data)
+        else find_missing_or_corrupt(image_entries)
     )
 
-    logger.info(f"Images to download: {len(images_to_download)}")
-    for idx, image_data in enumerate(images_to_download, start=1):
-        logger.info(f"  {idx}. {image_data.file_name}")
+    logger.info(f"Entries to download: {len(entries_to_download)}")
+    for idx, entry in enumerate(entries_to_download, start=1):
+        logger.info(f"  {idx}. {entry.file_name}")
 
     IMAGES_DIR_PATH.mkdir(exist_ok=True)
 
-    logger.info(f"Downloading {len(images_to_download)} images")
-    image_paths = download_images(images_to_download)
+    logger.info(f"Downloading {len(entries_to_download)} images")
+    image_paths = download_images(entries_to_download)
 
     logger.info(f"Saving {len(image_paths)} resized versions")
-    save_resized_versions(image_paths, resizes=(0.5, 0.25, 0.125, 0.0675))
+    save_resized_copies(image_paths, scale_factors=(0.5, 0.25, 0.125, 0.0675))
 
 
 if __name__ == "__main__":
-    main(IMAGES_TO_DOWNLOAD_PATH)
+    main(MANIFEST_PATH)
