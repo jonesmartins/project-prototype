@@ -1,3 +1,36 @@
+/**/*
+
+!**/
+
+# ---------
+# Allow list
+# ---------
+
+!/**/*.py
+!/**/*.yml
+!/**/*.yaml
+!/**/*.sh
+!/**/*.bash
+!/**/*.json
+!/**/*.md
+!/**/*.txt
+
+!/LICENSE
+!/.gitignore
+!/zensical.toml
+!/justfile
+!/.editorconfig
+!/.python-version
+
+# ---------
+# Deny list
+# ---------
+
+# Project specific:
+tests/resources/images/
+
+# Generated deny list:
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -62,8 +95,7 @@ dmypy.json
 site/
 
 # IDE files
-# .idea/
-# .vscode/
+.idea/
+.vscode/
 
-# Project specific
-tests/resources/images
+
