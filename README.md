@@ -1,27 +1,24 @@
 # project-prototype
 
-<https://gist.github.com/DomPizzie/7a5ff55ffa9081f2de27c315f5018afc>
-<https://github.com/jehna/readme-best-practices/blob/master/README-default.md>
-<https://github.com/icholy/ttygif>
-<https://asciinema.org/>
-
 This project is a prototype of a [pycrusher](https://github.com/jonesmartins/pycrusher) successor.
 This prototype is intended to be used as a library and a simplified CLI.
 
-## Table of contents
+## 1. Table of contents
 
-## Installation
+...
 
-### CLI
+## 2. Installation
+
+### 2.1. CLI
 
 ```bash
 uvx install https://github.com/jonesmartins/project-prototype
 
-whatever image.jpeg
+...
 
 ```
 
-### Library
+### 2.2. Library
 
 ```bash
 pip install https://github.com/jonesmartins/project-prototype
@@ -32,20 +29,16 @@ pip install https://github.com/jonesmartins/project-prototype
 
 ```
 
-### Roadmap
+## 3. Features
 
-- [] Support JPEG compression
-- [] Support AVIF compression
-- [] Support JPEG2000 compression
-- [] Support Webp compression
-- [] Support JPEG XL compression
+...
 
-## Links
+## 4. Links
 
 - Repository: <https://github.com/jonesmartins/project-prototype>
 - Related projects:
   - ??
 
-## License
+## 5. License
 
 [MIT](https://github.com/jonesmartins/project-prototype/blob/main/LICENSE) © Jones Martins
